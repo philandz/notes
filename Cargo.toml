@@ -24,3 +24,7 @@ async-trait = "0.1"
 philand_logging     = { package = "logging",     path = "../libs/logging" }
 philand_application = { package = "application", path = "../libs/application" }
 philand_storage     = { package = "storage",     path = "../libs/storage" }
+
+[dev-dependencies]
+# Prints the real error behind "database error" when an integration test fails.
+tracing-subscriber = "0.3"

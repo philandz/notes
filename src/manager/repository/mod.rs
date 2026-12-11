@@ -200,19 +200,27 @@ impl NotesRepository {
         Ok(notes)
     }
 
+    /// Brings the note's tags and links to `n`'s. Deletes only the rows that went, by their full
+    /// key: a `DELETE … WHERE note_id = ?` that matches nothing takes a gap lock, and two notes
+    /// saved at once then deadlock on their inserts (seen on MySQL 8). The caller holds the
+    /// note's row lock (save) or created the note in this transaction (insert).
     async fn replace_tags_links(
         tx: &mut Transaction<'_, MySql>,
         n: &NoteRow,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("DELETE FROM notes_tags WHERE note_id = ?")
-            .bind(&n.id)
-            .execute(&mut **tx)
-            .await?;
-        sqlx::query("DELETE FROM notes_links WHERE note_id = ?")
-            .bind(&n.id)
-            .execute(&mut **tx)
-            .await?;
-        for t in &n.tags {
+        let old_tags: Vec<String> =
+            sqlx::query_scalar("SELECT tag FROM notes_tags WHERE note_id = ?")
+                .bind(&n.id)
+                .fetch_all(&mut **tx)
+                .await?;
+        for t in old_tags.iter().filter(|t| !n.tags.contains(t)) {
+            sqlx::query("DELETE FROM notes_tags WHERE note_id = ? AND tag = ?")
+                .bind(&n.id)
+                .bind(t)
+                .execute(&mut **tx)
+                .await?;
+        }
+        for t in n.tags.iter().filter(|t| !old_tags.contains(t)) {
             // IGNORE: two spellings the collation sees as one tag.
             sqlx::query("INSERT IGNORE INTO notes_tags (note_id, org_id, tag) VALUES (?, ?, ?)")
                 .bind(&n.id)
@@ -221,7 +229,21 @@ impl NotesRepository {
                 .execute(&mut **tx)
                 .await?;
         }
-        for (kind, ref_id) in &n.links {
+
+        let old_links: Vec<(String, String)> =
+            sqlx::query_as("SELECT kind, ref_id FROM notes_links WHERE note_id = ?")
+                .bind(&n.id)
+                .fetch_all(&mut **tx)
+                .await?;
+        for (kind, ref_id) in old_links.iter().filter(|l| !n.links.contains(l)) {
+            sqlx::query("DELETE FROM notes_links WHERE note_id = ? AND kind = ? AND ref_id = ?")
+                .bind(&n.id)
+                .bind(kind)
+                .bind(ref_id)
+                .execute(&mut **tx)
+                .await?;
+        }
+        for (kind, ref_id) in n.links.iter().filter(|l| !old_links.contains(l)) {
             sqlx::query("INSERT IGNORE INTO notes_links (note_id, org_id, kind, ref_id) VALUES (?, ?, ?, ?)")
                 .bind(&n.id)
                 .bind(&n.org_id)
@@ -234,6 +256,10 @@ impl NotesRepository {
     }
 
     pub async fn insert(&self, n: &NoteRow) -> Result<(), sqlx::Error> {
+        retry_deadlock(|| self.insert_once(n)).await
+    }
+
+    async fn insert_once(&self, n: &NoteRow) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO notes_notes (id, org_id, title, body, pinned, archived, created_by, updated_by, \
@@ -258,6 +284,15 @@ impl NotesRepository {
     /// Saves `next` over `prev` when the note is still at `prev.version`; keeps `prev` as a
     /// version when `snapshot`. Returns false when someone saved in between.
     pub async fn save(
+        &self,
+        prev: &NoteRow,
+        next: &NoteRow,
+        snapshot: bool,
+    ) -> Result<bool, sqlx::Error> {
+        retry_deadlock(|| self.save_once(prev, next, snapshot)).await
+    }
+
+    async fn save_once(
         &self,
         prev: &NoteRow,
         next: &NoteRow,
@@ -397,5 +432,30 @@ impl NotesRepository {
         .iter()
         .map(|r| Ok((r.try_get("tag")?, r.try_get("n")?)))
         .collect()
+    }
+}
+
+/// MySQL error 1213 (SQLSTATE 40001): InnoDB rolled the transaction back to break a deadlock.
+fn is_deadlock(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("40001"))
+}
+
+/// Runs a whole transaction again when InnoDB chose it as a deadlock victim (it was rolled back,
+/// so running it again is safe), as MySQL advises; up to three more times.
+async fn retry_deadlock<T, F, Fut>(mut run: F) -> Result<T, sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
+{
+    let mut tries = 0u64;
+    loop {
+        match run().await {
+            Err(e) if tries < 3 && is_deadlock(&e) => {
+                tries += 1;
+                tracing::warn!("notes: deadlock, running the transaction again ({tries}/3)");
+                tokio::time::sleep(std::time::Duration::from_millis(15 * tries)).await;
+            }
+            other => return other,
+        }
     }
 }
