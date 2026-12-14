@@ -51,6 +51,8 @@ static MIGRATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static MIGRATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 async fn setup() -> Option<Ctx> {
+    // Repository errors are logged, the caller only sees "database error": show the log.
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     let Ok(url) = std::env::var("DATABASE_URL") else {
         eprintln!("DATABASE_URL not set: skipping notes integration tests");
         return None;
@@ -349,4 +351,54 @@ async fn lists_tags_links_and_rights() {
             .len(),
         1
     );
+}
+
+/// MySQL 8 CI: two notes created at once deadlocked (1213). Saving started with
+/// `DELETE … WHERE note_id = ?`, which matches nothing for a new note and takes a gap lock;
+/// both inserts then waited on each other. Twenty at once must all go through.
+#[tokio::test]
+async fn notes_saved_at_the_same_time_do_not_deadlock() {
+    let Some(c) = setup().await else { return };
+    let biz = Arc::new(c.biz);
+    let runs: Vec<_> = (0..20)
+        .map(|i| {
+            let biz = biz.clone();
+            let (user, org) = (c.member.clone(), c.org.clone());
+            tokio::spawn(async move {
+                let mut n = input(
+                    &format!("Ghi chú {i}"),
+                    &["Nhà", "mua sắm", &format!("t{i}")],
+                );
+                n.links = vec![pb::NoteLink {
+                    kind: "task".into(),
+                    ref_id: format!("task-{i}"),
+                }];
+                let made = biz
+                    .create_note(
+                        &user,
+                        pb::CreateNoteRequest {
+                            org_id: org.clone(),
+                            note: Some(n.clone()),
+                        },
+                    )
+                    .await?;
+                n.tags = vec!["Nhà".into(), format!("u{i}")];
+                n.links = vec![];
+                biz.update_note(
+                    &user,
+                    pb::UpdateNoteRequest {
+                        id: made.id,
+                        note: Some(n),
+                        expected_version: made.version,
+                    },
+                )
+                .await
+            })
+        })
+        .collect();
+    for run in runs {
+        let saved = run.await.unwrap().expect("no deadlock");
+        assert_eq!(saved.tags.len(), 2);
+        assert!(saved.links.is_empty());
+    }
 }
